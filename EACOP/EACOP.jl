@@ -69,9 +69,7 @@ struct EACOP{R} <: SciMLBase.AbstractOptimizationAlgorithm
     rng::R
 end
 
-EACOP(; pop_multiplier = 10, nchange = 22, penalty = 1e6,
-        rng = Random.default_rng()) =
-    EACOP(pop_multiplier, nchange, penalty, rng)
+EACOP(; pop_multiplier = 10, nchange = 22, penalty = 1e6, rng = Random.default_rng()) = EACOP(pop_multiplier, nchange, penalty, rng)
 
 # ---------------------------------------------------------------------------
 # 2. Utilidades
@@ -156,6 +154,10 @@ end
 function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
                          maxiters = 1000, maxfevals = typemax(Int), kwargs...)
 
+    # Optimization.jl y otros envoltorios pueden pasar `nothing` en opciones no fijadas
+    maxiters  = something(maxiters, 1000)
+    maxfevals = something(maxfevals, typemax(Int))
+
     lb, ub = prob.lb, prob.ub
     (lb === nothing || ub === nothing) &&
         throw(ArgumentError("EACOP requiere cotas finitas `lb` y `ub`."))
@@ -206,7 +208,7 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
     b = population_size(nvar, alg.pop_multiplier)
     m = max(alg.pop_multiplier * nvar, b)
 
-    S  = QuasiMonteCarlo.sample(m, lb, ub, LatinHypercubeSample())   # nvar × m
+    S  = QuasiMonteCarlo.sample(m, lb, ub, LatinHypercubeSample(rng = rng))   # nvar × m
     fS = [f(view(S, :, k)) for k in 1:m]
 
     order = sortperm(fS)
@@ -230,7 +232,9 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
     child = zeros(nvar)
 
     iter = 0
-    retcode = SciMLBase.ReturnCode.MaxIters
+    # Sin criterio de convergencia: agotar el presupuesto es la terminación
+    # normal. Se cambia a INFEASIBLE al final si la solución viola restricciones.
+    retcode = SciMLBase.ReturnCode.Success
 
     while iter < maxiters
         iter += 1
@@ -293,10 +297,7 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
             copyto!(best_x, view(pop, :, kbest))
         end
 
-        if fevals[] ≥ maxfevals
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
-        end
+        fevals[] ≥ maxfevals && break
     end
 
     # --- E. Empaquetar el resultado ------------------------------------------
