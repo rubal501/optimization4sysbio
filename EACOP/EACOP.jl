@@ -19,7 +19,10 @@ Does not include the local search phase, as discussed in Section 1 of the articl
 """
 module EACOPOptimizer
 
-import SciMLBase
+using Reexport
+@reexport import SciMLBase
+@reexport using SciMLBase: OptimizationFunction, OptimizationProblem, solve,
+                           MaxSense, MinSense
 using QuasiMonteCarlo
 using Random
 
@@ -73,9 +76,7 @@ struct EACOP{R} <: SciMLBase.AbstractOptimizationAlgorithm
     rng::R
 end
 
-EACOP(; pop_multiplier = 10, nchange = 22, penalty = 1e6,
-        rng = Random.default_rng()) =
-    EACOP(pop_multiplier, nchange, penalty, rng)
+EACOP(; pop_multiplier = 10, nchange = 22, penalty = 1e6, rng = Random.default_rng()) = EACOP(pop_multiplier, nchange, penalty, rng)
 
 # ---------------------------------------------------------------------------
 # 2. Utility Functions
@@ -84,9 +85,9 @@ EACOP(; pop_multiplier = 10, nchange = 22, penalty = 1e6,
 """
     population_size(nvar, mult)
 
-Compute population size `b`: the first even number satisfying `b² - b ≥ mult * nvar`
-(Table 1 of the article). A minimum size of 6 is enforced so that the bias β is 
-well-defined (denominator `b - 2`).
+Tamaño de población `b`: el primer número par que cumple `b² - b ≥ mult·nvar`
+(Tabla 1 del artículo). El sesgo β (denominador `b - 2`) solo exige `b ≥ 3`;
+se impone un mínimo de 6 para que la población no sea trivialmente pequeña.
 """
 function population_size(nvar::Integer, mult::Integer)
     target = mult * nvar
@@ -118,20 +119,23 @@ function combine!(xnew, pop, i::Int, j::Int, b::Int, lb, ub, rng)
 end
 
 """
-    go_beyond(f, xpr, fpr, xch, fch, lb, ub, rng)
+    go_beyond(f, xpr, fpr, xch, fch, lb, ub, rng, exhausted)
 
-Algorithm 1: As long as the offspring continues to outperform its parent, generate 
-a new solution "beyond" in the parent → offspring direction. After two consecutive 
-improvements, the generation area is doubled (`Λ ← Λ/2`).
+Algoritmo 1: mientras el hijo siga superando a su padre, se crea una nueva
+solución "más allá" en la dirección padre → hijo. Tras dos mejoras consecutivas
+se duplica el área de generación (Λ ← Λ/2). La cadena se corta si
+`exhausted()` indica que se ha agotado el presupuesto.
 
 Returns `(x, f)` of the best solution found along the trajectory.
 """
-function go_beyond(f, xpr, fpr, xch, fch, lb, ub, rng)
+function go_beyond(f, xpr, fpr, xch, fch, lb, ub, rng, exhausted)
     improvement = 1
     Λ = 1.0
     xnew = similar(xch)
     while fch < fpr
-        # Rectangle defined by [xch - (xpr - xch)/Λ , xch]
+        # Sin presupuesto: el hijo actual ya mejora al padre, se devuelve él.
+        exhausted() && return xch, fch
+        # Rectángulo definido por [xch - (xpr - xch)/Λ , xch]
         @inbounds for k in eachindex(xnew)
             lo = xch[k] - (xpr[k] - xch[k]) / Λ
             hi = xch[k]
@@ -157,8 +161,47 @@ end
 # 3. SciMLBase.solve Overload
 # ---------------------------------------------------------------------------
 
+# `OptimizationState` vive en SciMLBase solo en algunas versiones (en otras está
+# en OptimizationBase); si no existe se pasa una NamedTuple con los mismos campos.
+function callback_state(iter, u, objective, original)
+    if isdefined(SciMLBase, :OptimizationState)
+        return SciMLBase.OptimizationState(; iter = iter, u = u,
+                                           objective = objective,
+                                           original = original)
+    end
+    return (; iter = iter, u = u, objective = objective, original = original)
+end
+
+"""
+    solve(prob::OptimizationProblem, alg::EACOP; maxiters = 1000,
+          maxfevals = typemax(Int), maxtime = Inf, callback = nothing)
+
+- `maxiters`, `maxfevals`, `maxtime` (segundos): criterios de parada; la
+  optimización termina con el primero que se alcance. `nothing` equivale al
+  valor por defecto. `maxfevals` se respeta exactamente salvo que sea menor que
+  el tamaño de población `b`: la población inicial necesita al menos `b`
+  evaluaciones.
+- `callback(state, loss)`: se llama al final de cada iteración con la mejor
+  solución hasta el momento (`state.u`, `state.iter`, `state.objective`). `loss`
+  es el objetivo penalizado en el sentido original del problema (coincide con
+  el objetivo si la solución es factible). Si devuelve `true`, se detiene la
+  optimización con `ReturnCode.Terminated`.
+- `prob.u0` se incluye siempre en la población inicial.
+
+`abstol` y `reltol` no tienen sentido para EACOP (no hay criterio de
+convergencia) y se ignoran con un aviso.
+"""
 function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
-                         maxiters = 1000, maxfevals = typemax(Int), kwargs...)
+                         maxiters = 1000, maxfevals = typemax(Int),
+                         maxtime = Inf, callback = nothing,
+                         abstol = nothing, reltol = nothing, kwargs...)
+
+    # Optimization.jl y otros envoltorios pueden pasar `nothing` en opciones no fijadas
+    maxiters  = something(maxiters, 1000)
+    maxfevals = something(maxfevals, typemax(Int))
+    maxtime   = something(maxtime, Inf)
+    (abstol !== nothing || reltol !== nothing) &&
+        @warn "EACOP no usa `abstol`/`reltol`; se ignoran."
 
     lb, ub = prob.lb, prob.ub
     (lb === nothing || ub === nothing) &&
@@ -170,37 +213,52 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
     rng  = alg.rng
     lb   = collect(float.(lb))
     ub   = collect(float.(ub))
+    T    = promote_type(eltype(lb), eltype(ub))
+    lb, ub = convert(Vector{T}, lb), convert(Vector{T}, ub)
 
-    # --- Optimization Sense --------------------------------------------------
-    # EACOP always minimizes; with MaxSense, -C(x) is minimized internally.
-    sgn = (prob.sense === SciMLBase.MaxSense) ? -1.0 : 1.0
+    # --- Sentido de la optimización ------------------------------------------
+    # EACOP minimiza siempre; con MaxSense se minimiza internamente -C(x).
+    sgn = (prob.sense === SciMLBase.MaxSense) ? -1 : 1
 
     # --- Constraints: Static Penalty (Eq. 17) --------------------------------
     has_cons = hasproperty(prob.f, :cons) && (prob.f.cons !== nothing) &&
                (prob.lcons !== nothing) && (prob.ucons !== nothing)
     ncons    = has_cons ? length(prob.lcons) : 0
-    cons_buf = zeros(ncons)
-    lcons    = has_cons ? collect(float.(prob.lcons)) : Float64[]
-    ucons    = has_cons ? collect(float.(prob.ucons)) : Float64[]
+    cons_iip = SciMLBase.isinplace(prob)
+    cons_buf = zeros(T, ncons)
+    lcons    = has_cons ? collect(float.(prob.lcons)) : T[]
+    ucons    = has_cons ? collect(float.(prob.ucons)) : T[]
 
     # L-∞ norm of constraint violations (0.0 if the point is feasible)
     function violation(x)
-        has_cons || return 0.0
-        prob.f.cons(cons_buf, x, prob.p)
-        v = 0.0
+        has_cons || return zero(T)
+        c = if cons_iip
+            prob.f.cons(cons_buf, x, prob.p)
+            cons_buf
+        else
+            prob.f.cons(x, prob.p)
+        end
+        v = zero(T)
         @inbounds for i in 1:ncons
-            # Equality constraints are expressed as lcons[i] == ucons[i]
-            vi = max(lcons[i] - cons_buf[i], cons_buf[i] - ucons[i], 0.0)
+            # Las igualdades se expresan como lcons[i] == ucons[i]
+            vi = max(lcons[i] - c[i], c[i] - ucons[i], zero(T))
             v  = max(v, vi)
         end
         return v
     end
 
-    # Original, un-transformed objective (used for reporting the final result)
-    obj(x) = prob.f(x, prob.p)
+    # Objetivo original, sin transformar (para reportar el resultado).
+    # Se pasa siempre un `Vector` (no una vista) por si el usuario anota el tipo.
+    obj(x) = prob.f(x isa Vector ? x : collect(x), prob.p)
 
-    # Internal objective: F(x) = ±C(x) + w * max{viol} with function evaluation counter
+    # Presupuesto: evaluaciones, tiempo y parada pedida por el callback
     fevals = Ref(0)
+    halted = Ref(false)
+    out_of_fevals() = fevals[] ≥ maxfevals
+    out_of_time()   = time() - t0 ≥ maxtime
+    exhausted()     = halted[] || out_of_fevals() || out_of_time()
+
+    # Objetivo interno: F(x) = ±C(x) + w · max{viol}   con contador de evaluaciones
     function f(x)
         fevals[] += 1
         return sgn * obj(x) + alg.penalty * violation(x)
@@ -210,33 +268,49 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
     b = population_size(nvar, alg.pop_multiplier)
     m = max(alg.pop_multiplier * nvar, b)
 
-    S  = QuasiMonteCarlo.sample(m, lb, ub, LatinHypercubeSample())   # nvar × m
-    fS = [f(view(S, :, k)) for k in 1:m]
+    S = Matrix{T}(QuasiMonteCarlo.sample(m, lb, ub,
+                                         LatinHypercubeSample(rng = rng)))  # nvar × m
+    # El punto inicial del usuario se añade como un candidato más
+    has_u0 = prob.u0 !== nothing && length(prob.u0) == nvar
+    if has_u0
+        S = hcat(S, clamp.(convert(Vector{T}, vec(collect(prob.u0))), lb, ub))
+        m += 1
+    end
+    # Si el presupuesto no alcanza ni para la población inicial, se evalúan
+    # solo los primeros candidatos (u0 incluido).
+    m_eval = min(m, max(maxfevals, b))
+    cand   = has_u0 ? vcat(m, 1:m_eval-1) : collect(1:m_eval)
+    fS     = [f(view(S, :, k)) for k in cand]
 
-    order = sortperm(fS)
+    order = cand[sortperm(fS)]
+    fSall = Dict(zip(cand, fS))
     half  = b ÷ 2
     best_idx = order[1:half]                                       # Half selected by quality
     rest     = order[half+1:end]
     rand_idx = rest[randperm(rng, length(rest))[1:half]]       # Half selected randomly
     sel      = vcat(best_idx, rand_idx)
+    # Garantizar que u0 forma parte de la población
+    has_u0 && !(m in sel) && (sel[end] = m)
 
-    pop  = Matrix{Float64}(S[:, sel])
-    fpop = fS[sel]
+    pop  = S[:, sel]
+    fpop = [fSall[k] for k in sel]
     nstuck = zeros(Int, b)
 
     # Global best solution
     kbest  = argmin(fpop)
-    best_x = copy(pop[:, kbest])
+    best_x = pop[:, kbest]
     best_f = fpop[kbest]
 
-    # Reusable buffers
-    xnew  = zeros(nvar)
-    child = zeros(nvar)
+    # Buffers reutilizables
+    xnew  = zeros(T, nvar)
+    child = zeros(T, nvar)
 
     iter = 0
-    retcode = SciMLBase.ReturnCode.MaxIters
+    # Sin criterio de convergencia: agotar el presupuesto es la terminación
+    # normal. Se cambia a INFEASIBLE al final si la solución viola restricciones.
+    retcode = SciMLBase.ReturnCode.Success
 
-    while iter < maxiters
+    while iter < maxiters && !exhausted()
         iter += 1
 
         # Sort population by quality (required for Eqs. 12–13)
@@ -246,12 +320,15 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
         newpop  = copy(pop)
         newfpop = copy(fpop)
         labeled = falses(b)
+        nprocessed = 0
 
         for i in 1:b
-            # --- B. Combination: b - 1 offspring around member i -------------
+            exhausted() && break
+            # --- B. Combinación: b-1 hijos alrededor del miembro i -----------
             fchild = Inf
             for j in 1:b
                 j == i && continue
+                exhausted() && break
                 combine!(xnew, pop, i, j, b, lb, ub, rng)
                 fx = f(xnew)
                 if fx < fchild
@@ -263,24 +340,25 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
             # --- C. (1+1) Update + Go-Beyond ---------------------------------
             if fchild < fpop[i]
                 xg, fg = go_beyond(f, view(pop, :, i), fpop[i],
-                                   copy(child), fchild, lb, ub, rng)
+                                   copy(child), fchild, lb, ub, rng, exhausted)
                 newpop[:, i] = xg
                 newfpop[i]   = fg
                 labeled[i]   = true
             end
-
-            fevals[] ≥ maxfevals && break
+            nprocessed = i
         end
 
         pop, fpop = newpop, newfpop
 
-        # --- D. Local Optima Escape Mechanism --------------------------------
-        for i in 1:b
+        # --- D. Escape de óptimos locales -----------------------------------
+        # Solo cuentan los miembros procesados en esta iteración: si el
+        # presupuesto se agotó a mitad, el resto no ha tenido oportunidad.
+        for i in 1:nprocessed
             if labeled[i]
                 nstuck[i] = 0
             else
                 nstuck[i] += 1
-                if nstuck[i] > alg.nchange
+                if nstuck[i] > alg.nchange && !exhausted()
                     @inbounds for k in 1:nvar
                         pop[k, i] = lb[k] + (ub[k] - lb[k]) * rand(rng)
                     end
@@ -297,9 +375,13 @@ function SciMLBase.solve(prob::SciMLBase.OptimizationProblem, alg::EACOP;
             copyto!(best_x, view(pop, :, kbest))
         end
 
-        if fevals[] ≥ maxfevals
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
+        # Callback al estilo de Optimization.jl: devolver `true` detiene
+        if callback !== nothing
+            state = callback_state(iter, copy(best_x), sgn * best_f, nothing)
+            if callback(state, sgn * best_f) === true
+                halted[] = true
+                retcode  = SciMLBase.ReturnCode.Terminated
+            end
         end
     end
 
