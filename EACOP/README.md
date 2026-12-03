@@ -1,6 +1,7 @@
-Implementation of *Evolutionary Algorithm for Complex-process Optimization* (Egea, Martí & Banga, 2009), compatible with SciMLBase.
+# EACOP.jl
 
 
+Implementation of *Evolutionary Algorithm for Complex-process Optimization*, compatible with SciMLBase.
 
 ## How to use
 
@@ -27,3 +28,7 @@ Stopping criteria: `maxiters`, `maxfevals`, `maxtime` (seconds). A
 Pass `rng = Xoshiro(seed)` to `EACOP` for reproducible runs.
 
 ## TODO:
+- Do some benchmarks?
+
+## Reference:
+Egea, J. A., Martí, R., & Banga, J. R. (2010). An evolutionary method for complex-process optimization. Computers & Operations Research, 37(2), 315-324.
